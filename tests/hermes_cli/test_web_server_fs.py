@@ -1718,3 +1718,137 @@ def test_fs_read_data_url_allows_larger_html_artifacts_than_generic_attachments(
     latest_res = client.get("/api/fs/read-data-url", params={"path": str(latest_link)})
     assert latest_res.status_code == 200
     assert latest_res.json()["dataUrl"].startswith("data:text/html;base64,")
+
+
+# ---------------------------------------------------------------------------
+# GET /api/fs/search — the file explorer's fuzzy search, on the TUI gateway's ranker
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gateway_server(monkeypatch):
+    """The ranker is ``tui_gateway.server._fuzzy_rank_paths``; clear its per-root listing cache so
+    a reused tmp path can never serve a stale listing."""
+    from tui_gateway import server
+
+    server._fuzzy_cache.clear()
+    yield server
+    server._fuzzy_cache.clear()
+
+
+def _tree(root: Path) -> None:
+    (root / "widget.ts").write_text("x")
+    (root / "src").mkdir()
+    (root / "src" / "appChrome.tsx").write_text("x")
+    (root / "src" / "wild-dog-eats-toast.ts").write_text("x")
+    (root / ".hidden.txt").write_text("x")
+    (root / ".env").write_text("SECRET=1\n")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "widget.ts").write_text("x")
+
+
+def _search(client, root, q, **params):
+    response = client.get("/api/fs/search", params={"path": str(root), "q": q, **params})
+    assert response.status_code == 200, response.text
+    return response.json()["entries"]
+
+
+def test_search_exact_basename_outranks_subsequence(client, gateway_server, tmp_path):
+    _tree(tmp_path)
+
+    entries = _search(client, tmp_path, "widget.ts")
+    names = [e["name"] for e in entries]
+
+    assert names[0] == "widget.ts"
+    assert entries[0]["rank"] == 0
+    subsequence = [e for e in entries if e["name"].startswith("wild-dog")]
+    assert subsequence and subsequence[0]["rank"] == 4
+    assert names.index("widget.ts") < names.index(subsequence[0]["name"])
+
+
+def test_search_tiers_cover_prefix_and_word_boundary(client, gateway_server, tmp_path):
+    _tree(tmp_path)
+
+    assert {e["name"]: e["rank"] for e in _search(client, tmp_path, "app")}["appChrome.tsx"] == 1
+    assert {e["name"]: e["rank"] for e in _search(client, tmp_path, "chrome")}["appChrome.tsx"] == 2
+    assert {e["name"]: e["rank"] for e in _search(client, tmp_path, "idget")}["widget.ts"] == 3
+
+
+def test_search_finds_a_folder_with_no_matching_file_inside(client, gateway_server, tmp_path):
+    nested = tmp_path / "outer" / "Desktop"
+    nested.mkdir(parents=True)
+    (nested / "notes.md").write_text("x")
+
+    match = [e for e in _search(client, tmp_path, "Desktop") if e["name"] == "Desktop"]
+    assert match
+    assert match[0]["isDirectory"] is True
+    assert match[0]["path"] == str(nested)
+
+
+def test_search_hides_dotfiles_unless_query_starts_with_dot_and_never_returns_sensitive(
+    client, gateway_server, tmp_path
+):
+    _tree(tmp_path)
+
+    assert not _search(client, tmp_path, "hidden")
+    assert _search(client, tmp_path, ".hidden")
+    assert not _search(client, tmp_path, ".env")
+
+
+def test_search_caps_results(client, gateway_server, tmp_path):
+    for i in range(40):
+        (tmp_path / f"match{i}.txt").write_text("x")
+
+    assert len(_search(client, tmp_path, "match", limit=5)) == 5
+    assert len(_search(client, tmp_path, "match", limit=0)) >= 1
+    assert len(_search(client, tmp_path, "match", limit=10_000)) == 40
+
+
+def test_search_uses_the_gateway_ranker_not_a_second_one(client, gateway_server, tmp_path, monkeypatch):
+    (tmp_path / "anything.txt").write_text("x")
+    monkeypatch.setattr(
+        gateway_server, "_fuzzy_rank_paths", lambda root, query: [((0, 1), "planted/x.md", "x.md", False)]
+    )
+
+    assert _search(client, tmp_path, "whatever") == [
+        {"name": "x.md", "path": str(tmp_path / "planted" / "x.md"), "isDirectory": False, "rank": 0}
+    ]
+
+
+def test_fs_search_route_returns_fs_list_entry_shape(client, gateway_server, tmp_path):
+    _tree(tmp_path)
+
+    entry = _search(client, tmp_path, "widget.ts")[0]
+    listing = client.get("/api/fs/list", params={"path": str(tmp_path)})
+
+    assert set(entry) == set(listing.json()["entries"][0]) | {"rank"}
+    assert entry == {"name": "widget.ts", "path": str(tmp_path / "widget.ts"), "isDirectory": False, "rank": 0}
+
+
+def test_fs_search_hardens_path_like_fs_list(client, gateway_server, tmp_path):
+    for bad in ("", "   ", "with\0nul"):
+        search = client.get("/api/fs/search", params={"path": bad, "q": "a"})
+        listing = client.get("/api/fs/list", params={"path": bad})
+        assert search.status_code == 400, bad
+        assert search.status_code == listing.status_code, bad
+
+
+def test_fs_search_missing_path_is_200_not_404(client, gateway_server, tmp_path):
+    missing = client.get("/api/fs/search", params={"path": str(tmp_path / "nope"), "q": "x"})
+    assert missing.status_code == 200
+    assert missing.json() == {"entries": [], "error": "ENOENT"}
+
+    a_file = tmp_path / "afile.txt"
+    a_file.write_text("x")
+    not_dir = client.get("/api/fs/search", params={"path": str(a_file), "q": "x"})
+    assert not_dir.status_code == 200
+    assert not_dir.json() == {"entries": [], "error": "ENOTDIR"}
+
+    absent_route = client.get("/api/fs/search-that-does-not-exist", params={"path": "/"})
+    assert absent_route.status_code == 404
+    assert "entries" not in absent_route.json()
+
+
+def test_fs_search_requires_auth(tmp_path):
+    response = TestClient(web_server.app).get("/api/fs/search", params={"path": str(tmp_path), "q": "a"})
+    assert response.status_code == 401

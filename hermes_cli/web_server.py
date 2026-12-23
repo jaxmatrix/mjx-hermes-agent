@@ -325,7 +325,10 @@ def _has_valid_session_token(request: Request) -> bool:
 # instead (``web_server_file_tickets``), so the session token never lands in
 # their download history or a copyable media URL. The OAuth gate still requires
 # its session cookie; query credentials are only accepted by the loopback gate.
-_QUERY_TOKEN_API_PATHS: frozenset[str] = frozenset({"/api/files/download"})
+_QUERY_TOKEN_API_PATHS: frozenset[str] = frozenset({
+    "/api/files/download",
+    "/api/files/download-archive",
+})
 
 
 def _has_valid_query_token(request: Request, path: str) -> bool:
