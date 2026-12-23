@@ -22,7 +22,7 @@ _LOGIN_HTML_TEMPLATE = """\
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Sign in — Hermes Agent</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -68,11 +68,17 @@ _LOGIN_HTML_TEMPLATE = """\
     background-attachment: fixed;
   }}
 
-  /* Layout: vertically center on tall screens, top-anchor on short. */
+  /* Layout: vertically center on tall screens, top-anchor on short.
+     Safe area on all four sides: on edge-to-edge mobile webviews this
+     server-rendered document draws outside the SPA shell, so raw `env()`
+     is required here. */
   body {{
     display: grid;
     place-items: center;
-    padding: clamp(1.5rem, 6vh, 6rem) 1.25rem;
+    padding-top: max(clamp(1.5rem, 6vh, 6rem), env(safe-area-inset-top));
+    padding-bottom: max(clamp(1.5rem, 6vh, 6rem), env(safe-area-inset-bottom));
+    padding-left: max(1.25rem, env(safe-area-inset-left));
+    padding-right: max(1.25rem, env(safe-area-inset-right));
   }}
 
   main {{
@@ -282,7 +288,7 @@ _NOTICE_HTML_TEMPLATE = """\
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{title}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -303,9 +309,13 @@ _NOTICE_HTML_TEMPLATE = """\
     font-size: 16px; line-height: 1.5;
     -webkit-font-smoothing: antialiased;
   }
+  /* Safe area on all four sides: same contract as _LOGIN_HTML_TEMPLATE above. */
   body {
     display: grid; place-items: center;
-    padding: clamp(1.5rem, 6vh, 6rem) 1.25rem;
+    padding-top: max(clamp(1.5rem, 6vh, 6rem), env(safe-area-inset-top));
+    padding-bottom: max(clamp(1.5rem, 6vh, 6rem), env(safe-area-inset-bottom));
+    padding-left: max(1.25rem, env(safe-area-inset-left));
+    padding-right: max(1.25rem, env(safe-area-inset-right));
   }
   main {
     width: 100%; max-width: 32rem;
