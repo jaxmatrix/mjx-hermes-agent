@@ -38,6 +38,9 @@ SESSION_RT_COOKIE = "hermes_session_rt"
 SESSION_PROVIDER_COOKIE = "hermes_session_provider"
 PKCE_COOKIE = "hermes_session_pkce"
 SSO_ATTEMPT_COOKIE = "hermes_sso_attempt"
+#: One-shot marker set by /auth/logout when signed in via a trusted-proxy assertion;
+#: tells /login to finish sign-out at the proxy instead of bouncing straight back in.
+SIGNED_OUT_COOKIE = "hermes_signed_out"
 #: The Webapp's sign-in binding (``hermes_cli.webapp_sign_in``); set beside the session cookies.
 WEBAPP_SIGNIN_COOKIE = "hermes_webapp_signin"
 
@@ -51,6 +54,8 @@ _PKCE_MAX_AGE = 10 * 60
 # Long enough for one portal round trip / back-button; short enough that a user returning later
 # gets a fresh silent attempt rather than a stuck /login.
 _SSO_ATTEMPT_MAX_AGE = 60
+# Covers the SPA's POST /auth/logout -> /login hop behind an identity-aware proxy.
+_SIGNED_OUT_MAX_AGE = 60
 # Cheap pre-filter: legacy wire forms always contain ``%`` or ``;`` (outside base64url).
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
@@ -250,6 +255,26 @@ def clear_sso_attempt_cookie(response: Response, *, prefix: str = "", gateway: s
     """Delete the auto-SSO marker (every variant) so it never suppresses a later silent attempt."""
     _clear_cookie_variants(
         response, gateway_cookie_name(SSO_ATTEMPT_COOKIE, gateway), prefix=prefix, https_samesite="lax",
+        bare_attrs=_common_attrs(use_https=False, prefix=prefix))
+
+
+def set_signed_out_cookie(
+    response: Response, *, use_https: bool, prefix: str = "", gateway: str = ""
+) -> None:
+    """Set the one-shot marker indicating logout from a proxy-authenticated dashboard."""
+    _set(response, gateway_cookie_name(SIGNED_OUT_COOKIE, gateway), "1",
+         max_age=_SIGNED_OUT_MAX_AGE, use_https=use_https, prefix=prefix)
+
+
+def read_signed_out_cookie(request: Request, gateway: str = "") -> Optional[str]:
+    """Return the signed-out marker value if present (any variant), else None."""
+    return _read_with_fallback(request, gateway_cookie_name(SIGNED_OUT_COOKIE, gateway))
+
+
+def clear_signed_out_cookie(response: Response, *, prefix: str = "", gateway: str = "") -> None:
+    """Delete the signed-out marker (every variant)."""
+    _clear_cookie_variants(
+        response, gateway_cookie_name(SIGNED_OUT_COOKIE, gateway), prefix=prefix, https_samesite="lax",
         bare_attrs=_common_attrs(use_https=False, prefix=prefix))
 
 

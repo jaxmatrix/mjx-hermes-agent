@@ -12,9 +12,32 @@ href to walk the OAuth flow.
 from __future__ import annotations
 
 import html
+import os
 from urllib.parse import quote, urlencode
 
 from hermes_cli.dashboard_auth.registry import list_interactive_entries, list_session_providers
+
+
+def _brand_css_link() -> str:
+    """Optional external stylesheet link controlled by ``HERMES_DASHBOARD_BRAND_CSS``.
+
+    Allows self-hosted deployments to theme server-rendered auth pages with their own
+    brand CSS without modifying Hermes templates. Only root-relative (``/...``, not
+    protocol-relative ``//...``) or ``https://`` URLs are accepted.
+    """
+    href = os.environ.get("HERMES_DASHBOARD_BRAND_CSS", "").strip()
+    if not href:
+        return ""
+    if (href.startswith("/") and not href.startswith("//")) or href.startswith("https://"):
+        return f'\n<link rel="stylesheet" href="{html.escape(href, quote=True)}">'
+    return ""
+
+
+def _inject_brand_css(page_html: str) -> str:
+    link = _brand_css_link()
+    if not link:
+        return page_html
+    return page_html.replace("</head>", f"{link}\n</head>", 1)
 
 # Single curly braces are ``str.format`` placeholders; CSS curlies are doubled.
 _LOGIN_HTML_TEMPLATE = """\
@@ -347,11 +370,35 @@ _NOTICE_HTML_TEMPLATE = """\
 
 def _render_notice_html(*, title: str, heading: str, body: str) -> str:
     """Render a notice-only page in the login design system (literal CSS braces, no ``str.format``)."""
-    return (
+    return _inject_brand_css(
         _NOTICE_HTML_TEMPLATE
         .replace("{title}", title)
         .replace("{heading}", heading)
         .replace("{body}", body)
+    )
+
+
+def render_auth_error_html(
+    *,
+    title: str,
+    message: str,
+    retry_href: str = "/login",
+    hint: str = "",
+    action_label: str = "Try again",
+) -> str:
+    """Render an access-denied or auth-error page with a retry/switch-account link."""
+    safe_title = html.escape(title)
+    safe_msg = html.escape(message)
+    safe_href = html.escape(retry_href, quote=True)
+    safe_action = html.escape(action_label)
+    parts = [f"<p>{safe_msg}</p>"]
+    if hint:
+        parts.append(f"<p>{html.escape(hint)}</p>")
+    parts.append(f'<p><a class="retry-btn" href="{safe_href}">{safe_action}</a></p>')
+    return _render_notice_html(
+        title=f"{safe_title} — Hermes Agent",
+        heading=safe_title,
+        body="\n".join(parts),
     )
 
 
@@ -534,10 +581,10 @@ def render_login_html(*, next_path: str = "", prefix: str = "") -> str:
         for name, p in interactive
     ]
     needs_password_script = any(getattr(p, "supports_password", False) for _, p in interactive)
-    html_out = _LOGIN_HTML_TEMPLATE.format(
+    html_out = _inject_brand_css(_LOGIN_HTML_TEMPLATE.format(
         provider_buttons="\n".join(buttons),
         password_script=_PASSWORD_FORM_SCRIPT if needs_password_script else "",
-    )
+    ))
     # Inject the reverse-proxy prefix so the password-login JS can read
     # it from the <main> element's data attribute.  ``str.replace`` after ``str.format``
     # avoids interfering with the CSS ``{{ }}`` doubling in the template.
@@ -582,8 +629,8 @@ def render_native_provider_choice_html(
     if not buttons:
         return _EMPTY_HTML
     return _apply_proxy_prefix(
-        _LOGIN_HTML_TEMPLATE.format(
-            provider_buttons="\n".join(buttons), password_script=""),
+        _inject_brand_css(_LOGIN_HTML_TEMPLATE.format(
+            provider_buttons="\n".join(buttons), password_script="")),
         prefix)
 
 

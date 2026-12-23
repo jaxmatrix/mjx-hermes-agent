@@ -107,6 +107,11 @@ def list_interactive_entries() -> list[ProviderEntry]:
     return [e for e in list_session_entries() if getattr(e.provider, "interactive_login", True)]
 
 
+def list_assertion_entries() -> list[ProviderEntry]:
+    """:func:`list_provider_entries` for providers with ``supports_assertion`` True."""
+    return [e for e in list_provider_entries() if getattr(e.provider, "supports_assertion", False)]
+
+
 def list_providers(*, scope: Optional[str] = None) -> list[DashboardAuthProvider]:
     """All registered providers, in registration order. Name them by :func:`list_provider_entries`."""
     return [e.provider for e in list_provider_entries(scope=scope)]
@@ -132,6 +137,13 @@ def list_interactive_providers() -> list[DashboardAuthProvider]:
     wherever a name is shown or sent); the verify/refresh loops keep the session providers, so a
     provisioned-credential provider still authenticates."""
     return [e.provider for e in list_interactive_entries()]
+
+
+def list_assertion_providers() -> list[DashboardAuthProvider]:
+    """Providers with ``supports_assertion`` True: verify a signed identity assertion forwarded
+    by a trusted identity-aware proxy in front of the dashboard. Checked before bearer/cookie
+    auth; when empty, assertion headers are ignored."""
+    return [e.provider for e in list_assertion_entries()]
 
 
 def register_global_provider(provider: DashboardAuthProvider) -> str:
