@@ -18,13 +18,14 @@ from typing import Awaitable, Callable
 from urllib.parse import quote
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from hermes_cli import webapp_sign_in
 from hermes_cli.dashboard_auth import get_provider
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
-from hermes_cli.dashboard_auth.base import ProviderError
+from hermes_cli.dashboard_auth.base import (
+    AccountNotAllowedError, DashboardAuthProvider, ProviderError)
 from hermes_cli.dashboard_auth.cookies import (
     clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
     read_session_provider, read_sso_attempt_cookie, set_session_cookies,
@@ -33,7 +34,7 @@ from hermes_cli.dashboard_auth.login_mode import auto_sso_enabled
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
-from hermes_cli.dashboard_auth.registry import list_interactive_entries
+from hermes_cli.dashboard_auth.registry import list_assertion_entries, list_interactive_entries
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age as _expires_in_seconds, client_ip as _client_ip,
     cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path, keyed_identity,
@@ -324,6 +325,68 @@ async def _serve_bearer(request: Request, call_next: Callable[[Request], Awaitab
     return _unauth_response(request, reason="invalid_or_expired_session")
 
 
+def _account_not_allowed_response(request: Request, provider: DashboardAuthProvider) -> Response:
+    """403 for a verified proxy identity that is not allowed on this dashboard."""
+    if request.url.path.startswith("/api/"):
+        return JSONResponse(
+            {
+                "error": "account_not_allowed",
+                "detail": "this account is not allowed on this dashboard",
+            },
+            status_code=403,
+        )
+    from hermes_cli.dashboard_auth.login_page import render_auth_error_html
+
+    sign_out = getattr(provider, "sign_out_url", "")
+    return HTMLResponse(
+        render_auth_error_html(
+            title="Access denied",
+            message="You signed in successfully, but this account is not allowed on this dashboard.",
+            retry_href=sign_out or f"{prefix_from_request(request)}/login",
+            hint="Signed into the wrong account? Switch accounts to sign in with an allowed one.",
+            action_label="Use a different account" if sign_out else "Try again",
+        ),
+        status_code=403,
+    )
+
+
+async def _verify_assertion(request: Request):
+    """Verify a trusted-proxy identity assertion, if the request carries one.
+
+    Returns ``None`` when no assertion provider matches the request headers (fall through to
+    bearer/cookie auth). Otherwise ``(session, None)`` or ``(None, denial_response)``; a failed
+    assertion never falls back to cookie auth.
+    """
+    for name, provider in list_assertion_entries():
+        header = getattr(provider, "assertion_header", "")
+        token = request.headers.get(header, "") if header else ""
+        if not token:
+            continue
+        try:
+            session = await run_in_threadpool(provider.verify_assertion, assertion=token)
+        except AccountNotAllowedError:
+            audit_log(
+                AuditEvent.LOGIN_FAILURE,
+                provider=name,
+                reason="account_not_allowed",
+                ip=_client_ip(request),
+            )
+            return None, _account_not_allowed_response(request, provider)
+        except ProviderError as e:
+            _log.warning("dashboard-auth: provider %r could not verify an assertion: %s", name, e)
+            return None, unreachable_response(f"Auth provider {name!r} unreachable")
+        if session is None:
+            audit_log(
+                AuditEvent.SESSION_VERIFY_FAILURE,
+                provider=name,
+                reason="invalid_assertion",
+                ip=_client_ip(request),
+            )
+            return None, _unauth_response(request, reason="invalid_or_expired_session")
+        return session, None
+    return None
+
+
 async def gated_auth_middleware(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Engaged only when ``app.state.auth_required is True``."""
@@ -346,6 +409,18 @@ async def gated_auth_middleware(
     cookie_logout = (own_origin or other_page) and request.url.path == "/auth/logout"
     if _path_is_public(request.url.path) and not cookie_logout:
         return await call_next(request)
+    # Trusted-proxy assertion path: when an identity-aware proxy (e.g. Pomerium, Cloudflare
+    # Access) fronts the dashboard, it forwards a signed identity assertion per request and no
+    # dashboard cookie is set. Verified before bearer/cookie paths; a rejected assertion fails
+    # closed without falling through.
+    if not cookie_logout:
+        assertion = await _verify_assertion(request)
+        if assertion is not None:
+            assertion_session, denial = assertion
+            if denial is not None:
+                return denial
+            request.state.session = assertion_session
+            return await call_next(request)
     # RFC 8252 native-app bearer path: the same provider-minted access token the cookie flow
     # stores, verified with the same provider stack, no cookie read or set. A presented-but-
     # invalid bearer gets the structured 401 so the desktop refreshes/re-logs instead of

@@ -44,6 +44,14 @@ class ProviderError(Exception):
     """IDP unreachable / transient failure. Middleware -> HTTP 503."""
 
 
+class AccountNotAllowedError(ProviderError):
+    """A genuine identity that this dashboard does not admit (Middleware -> HTTP 403).
+
+    Subclasses ``ProviderError`` so callers matching either keep working; the gate answers 403
+    instead of 503 because authentication succeeded and the account failed the owner/allowlist check.
+    """
+
+
 class InvalidCodeError(Exception):
     """A code, state or token failed validation (not an outage): the OAuth callback answers 400,
     ``verify_session`` returns ``None``."""
@@ -134,6 +142,9 @@ class DashboardAuthProvider(ABC):
     supports_token: bool = False
     supports_peer_pass: bool = False
     supports_session: bool = True
+    supports_assertion: bool = False
+    assertion_header: str = ""
+    sign_out_url: str = ""
     interactive_login: bool = True
     refresh_reuse_detection: bool = True
     single_account: bool = False
@@ -200,6 +211,18 @@ class DashboardAuthProvider(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} does not support peer passes "
             "(set supports_peer_pass = True and override verify_peer_pass)")
+
+    def verify_assertion(self, *, assertion: str) -> Optional[Session]:
+        """Verify a signed identity assertion forwarded by a trusted identity-aware proxy.
+
+        Consulted only when ``supports_assertion`` is True with the request's
+        ``assertion_header`` value: return :class:`Session` when genuine and admitted, ``None``
+        when forged/expired/wrong-audience (401), raise :class:`AccountNotAllowedError` when
+        genuine but disallowed (403), or :class:`ProviderError` when unable to verify (503).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support proxy assertions "
+            "(set supports_assertion = True and override verify_assertion)")
 
 
 def assert_protocol_compliance(cls: type) -> None:

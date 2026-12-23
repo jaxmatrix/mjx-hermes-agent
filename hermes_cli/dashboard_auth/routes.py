@@ -33,15 +33,16 @@ from starlette.concurrency import run_in_threadpool
 
 from hermes_cli import webapp_sign_in
 from hermes_cli.dashboard_auth import (
-    completed_callbacks, get_provider, list_session_providers, native_flow)
+    completed_callbacks, get_provider, list_assertion_providers, list_session_providers,
+    native_flow)
 from hermes_cli.dashboard_auth import prefix as _prefix_mod
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import (
     InvalidCodeError, InvalidCredentialsError, ProviderError, Session)
 from hermes_cli.dashboard_auth.cookies import (
-    clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie, detect_https,
-    parse_pkce_payload, read_pkce_cookie, read_session_cookies, set_pkce_cookie,
-    set_session_cookies)
+    clear_pkce_cookie, clear_session_cookies, clear_signed_out_cookie, clear_sso_attempt_cookie,
+    detect_https, parse_pkce_payload, read_pkce_cookie, read_session_cookies,
+    read_signed_out_cookie, set_pkce_cookie, set_session_cookies, set_signed_out_cookie)
 from hermes_cli.dashboard_auth.login_mode import login_is_external
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html, render_native_sign_in_done_html,
@@ -278,6 +279,16 @@ def _start_upstream_login(request: Request, name: str, p, *, audit_failure: bool
     return resp
 
 
+def _edge_assertion(request: Request):
+    """Return ``(provider, assertion)`` when a registered assertion provider's header is present."""
+    for provider in list_assertion_providers():
+        header = getattr(provider, "assertion_header", "")
+        value = request.headers.get(header, "") if header else ""
+        if value:
+            return provider, value
+    return None
+
+
 # --- Public: login page + provider list ------------------------------------
 
 @router.get("/login", name="login_page")
@@ -286,6 +297,24 @@ async def login_page(request: Request) -> Response:
         return HTMLResponse(render_private_launch_html(surface(request.app.state)), headers=_NO_STORE)
     # ``next=`` is set by the gate's redirect but /login is reachable directly.
     next_path = _validate_post_login_target(request.query_params.get("next", ""))
+    # Behind a trusted identity-aware proxy the proxy owns sign-in and sign-out:
+    # - if /auth/logout just set the signed-out marker, forward to the proxy's sign_out_url
+    # - otherwise, if the proxy assertion is valid, bounce straight into the dashboard.
+    edge = _edge_assertion(request)
+    if edge is not None:
+        edge_provider, assertion = edge
+        gateway = webapp_sign_in.cookie_gateway(request)
+        if read_signed_out_cookie(request, gateway) and edge_provider.sign_out_url:
+            resp = RedirectResponse(url=edge_provider.sign_out_url, status_code=302, headers=_NO_STORE)
+            clear_signed_out_cookie(resp, prefix=_prefix(request), gateway=gateway)
+            return resp
+        try:
+            edge_session = await run_in_threadpool(edge_provider.verify_assertion, assertion=assertion)
+        except ProviderError:
+            edge_session = None
+        if edge_session is not None:
+            return RedirectResponse(
+                url=next_path or f"{_prefix(request)}/", status_code=302, headers=_NO_STORE)
     # ``dashboard.login: external`` hands /login straight to a sole non-password IdP.
     # Multi-provider setups and password providers still render so break-glass stays reachable.
     entries = list_interactive_entries()
@@ -662,9 +691,19 @@ async def auth_logout(request: Request):
     _audit(request, AuditEvent.LOGOUT, provider=(sess.provider if sess else "unknown"),
            user_id=(sess.user_id if sess else ""))
     prefix = _prefix(request)
-    resp = RedirectResponse(url=f"{prefix}/login", status_code=302)
-    clear_session_cookies(resp, prefix=prefix, gateway=webapp_sign_in.cookie_gateway(request))
+    gateway = webapp_sign_in.cookie_gateway(request)
+    behind_proxy = _edge_assertion(request) is not None
+    if behind_proxy and request.headers.get("sec-fetch-mode", "navigate") != "navigate":
+        # Called via SPA fetch() behind a proxy: answer 200 so the SPA navigates to /login,
+        # where the signed-out marker forwards to the proxy's sign_out_url (avoids cross-origin
+        # fetch redirect failures).
+        resp: Response = JSONResponse({"ok": True, "next": f"{prefix}/login"})
+    else:
+        resp = RedirectResponse(url=f"{prefix}/login", status_code=302)
+    clear_session_cookies(resp, prefix=prefix, gateway=gateway)
     _clear_pkce(resp, request)
+    if behind_proxy:
+        set_signed_out_cookie(resp, use_https=detect_https(request), prefix=prefix, gateway=gateway)
     return resp
 
 
