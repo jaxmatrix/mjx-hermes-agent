@@ -163,6 +163,10 @@ CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
         "Ask the user one or more questions when you need a decision or feedback. "
+        "WHEN TO ASK: only when the answer is genuinely the user's to give — a "
+        "decision you cannot resolve from the request, the files, or a sensible "
+        "default — and guessing wrong would cost real work or be hard to undo; "
+        "otherwise take the obvious option, name it as an assumption, and keep going. "
         "Pass every question "
         "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
@@ -178,9 +182,12 @@ CLARIFY_SCHEMA = {
         "Each response has status answered, skipped or unanswered "
         "(user_response is null unless answered); outcome is submitted, "
         "cancelled, timed_out or undelivered, with a notice saying why "
-        "when the wait ended without a submit. Prefer deciding "
-        "low-stakes questions yourself; don't use this for dangerous-command "
-        "confirmation (the terminal tool handles that)."
+        "when the wait ended without a submit; if the user doesn't answer, "
+        "proceed on your stated assumptions rather than asking again. "
+        "Do NOT ask what the conversation, the files, or the project's docs "
+        "already answer; permission to begin work you were already asked to "
+        "do; something already settled; or confirmation of dangerous commands "
+        "(the terminal tool handles that)."
     ),
     "parameters": {
         "type": "object",
