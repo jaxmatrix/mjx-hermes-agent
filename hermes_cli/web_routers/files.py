@@ -10,6 +10,7 @@ import binascii
 import contextlib
 import hashlib
 import importlib
+import io
 import logging
 import mimetypes
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import zipfile
 from datetime import datetime
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Dict, Optional
@@ -1131,6 +1133,132 @@ async def download_managed_file(request: Request, path: str):
     )
 
 
+# Folder downloads. A directory has no single-file representation, so the client asks for a
+# zip built ON THE FLY: no temp file and no BytesIO, because the tree can be tens of gigabytes
+# and this process serves every other dashboard request. `zipfile` writes into a rolling buffer
+# the generator drains after each member chunk, so the resident cost is one read chunk plus
+# whatever deflate has not emitted yet. The generator is synchronous on purpose:
+# StreamingResponse iterates a sync iterator on the threadpool, which is where file reads and
+# zlib compression belong.
+_ARCHIVE_READ_CHUNK = 256 * 1024
+_ARCHIVE_FLUSH_BYTES = 512 * 1024
+
+
+class _ZipStreamBuffer(io.RawIOBase):
+    """The unseekable sink `zipfile` writes a streamed archive into.
+
+    `ZipFile` probes for `seek`/`tell` and falls back to per-member data descriptors when the
+    sink cannot seek, which is the mode a streamed archive needs — `tell()` must be real (the
+    central directory is written from it), `seek()` must fail."""
+
+    def __init__(self) -> None:
+        self._pending = bytearray()
+        self._offset = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        chunk = bytes(data)
+        self._pending += chunk
+        self._offset += len(chunk)
+        return len(chunk)
+
+    def tell(self) -> int:
+        return self._offset
+
+    def pending(self) -> int:
+        return len(self._pending)
+
+    def drain(self) -> bytes:
+        out = bytes(self._pending)
+        del self._pending[:]
+        return out
+
+
+def _archive_members(root: Path):
+    """Every file that may go into the archive for ``root``.
+
+    Applies the browsing routes' exclusions to the walk: `_FS_READDIR_HIDDEN` build/VCS
+    directories, `_is_local_sensitive_path` credential files/dirs, live SQLite DBs, and symlinks
+    (which could walk out of a locked managed root)."""
+    stores = _local_stores()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        here = Path(dirpath)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name not in _FS_READDIR_HIDDEN
+            and not (here / name).is_symlink()
+            and not _is_local_sensitive_path(here / name, stores)
+        )
+        for name in sorted(filenames):
+            member = here / name
+            if name in _FS_READDIR_HIDDEN or member.is_symlink() or _is_local_sensitive_path(member, stores):
+                continue
+            yield member
+
+
+def _archive_filename_header(name: str) -> str:
+    """A `Content-Disposition` value that survives a non-ASCII directory name: an ASCII
+    `filename=` fallback plus the RFC 5987 `filename*` form current clients prefer."""
+    stem = name.strip() or "archive"
+    ascii_stem = "".join(ch for ch in stem if 32 <= ord(ch) < 127 and ch not in '"\\') or "archive"
+    encoded = urllib.parse.quote(f"{stem}.zip", safe="")
+    return f'attachment; filename="{ascii_stem}.zip"; filename*=UTF-8\'\'{encoded}'
+
+
+@router.get("/api/files/download-archive")
+async def download_managed_archive(request: Request, path: str):
+    """Stream a directory as a zip, built member by member as it is sent.
+
+    Same auth (including ``?token=`` on loopback), path hardening and sensitive-path denylist as
+    the other managed-files routes. Additive: a client feature-detects it, and tells this route's
+    404 (a plain ``detail``) from an unmatched ``/api/*`` path by the body."""
+    _policy, target, _display_path = await asyncio.to_thread(_resolve_managed_path, path, request)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Directory not found")
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail="Path is not a directory")
+    if await asyncio.to_thread(_is_local_sensitive_path, target):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+
+    def stream():
+        sink = _ZipStreamBuffer()
+        # Level 6, the same tradeoff hermes_cli/backup.py settled on: most of level 9's win at a
+        # fraction of the CPU, on a request thread.
+        with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for member in _archive_members(target):
+                try:
+                    _refuse_live_database(member)
+                    info = zipfile.ZipInfo.from_file(member, member.relative_to(target))
+                except (OSError, ValueError, HTTPException):
+                    # Vanished, unreadable, or live DB mid-walk: skip it — the response has
+                    # already started, so there is no status code left to send.
+                    continue
+                info.compress_type = archive.compression
+                info._compresslevel = archive.compresslevel  # ty: ignore[unresolved-attribute]
+                try:
+                    with member.open("rb") as source, archive.open(info, "w") as entry:
+                        while chunk := source.read(_ARCHIVE_READ_CHUNK):
+                            entry.write(chunk)
+                            if sink.pending() >= _ARCHIVE_FLUSH_BYTES:
+                                yield sink.drain()
+                except OSError:
+                    continue
+                if sink.pending():
+                    yield sink.drain()
+        # ZipFile.close() writes the central directory on the way out of the `with`; this final
+        # drain is what makes the stream a valid zip.
+        if sink.pending():
+            yield sink.drain()
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/zip",
+        headers={"Content-Disposition": _archive_filename_header(target.name)},
+    )
+
+
 @router.get("/api/files/stream")
 @router.head("/api/files/stream")
 async def stream_managed_file(
@@ -1339,6 +1467,65 @@ async def fs_list(path: str, request: Request, profile: Optional[str] = None):
             if isinstance(exc, exc_type):
                 return {"entries": [], "error": code}
         return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+
+
+_FS_SEARCH_DEFAULT_LIMIT = 50
+_FS_SEARCH_MAX_LIMIT = 500
+
+
+def _fs_search_entries(root: str, query: str, limit: int) -> list[dict]:
+    """``/api/fs/list``'s entry shape plus ``rank`` (0 exact … 4 subsequence), best-first.
+
+    The ranking is the TUI gateway's own ``_fuzzy_rank_paths`` — the walk ``complete.path``
+    uses — resolved on ``tui_gateway.server`` at call time, so the explorer and ``@`` completion
+    cannot disagree about what matches. Sensitive paths are filtered out as ``fs_list`` does."""
+    from tui_gateway import server as gateway_server
+
+    capped = max(1, min(int(limit or _FS_SEARCH_DEFAULT_LIMIT), _FS_SEARCH_MAX_LIMIT))
+    base = Path(root)
+    stores = _local_stores()
+    out: list[dict] = []
+    rank_paths = gateway_server._fuzzy_rank_paths  # ty: ignore[unresolved-attribute]
+    for rank, rel, name, is_dir in rank_paths(root, query):
+        entry_path = base.joinpath(*rel.split("/"))
+        if _is_local_sensitive_path(entry_path, stores):
+            continue
+        out.append({"name": name, "path": str(entry_path), "isDirectory": is_dir, "rank": rank[0]})
+        if len(out) >= capped:
+            break
+    return out
+
+
+@router.get("/api/fs/search")
+async def fs_search(
+    path: str,
+    request: Request,
+    q: str = "",
+    limit: int = _FS_SEARCH_DEFAULT_LIMIT,
+    profile: Optional[str] = None,
+):
+    """Fuzzy basename search under ``path`` — the file explorer's Cmd-P.
+
+    Additive route, so a client feature-detects it by BODY: it always answers 200 with an
+    ``entries`` list, including for a missing directory (``{"entries": [], "error": "ENOENT"}``,
+    ``fs_list``'s convention), while an unmatched ``/api/*`` path 404s without ``entries``."""
+    target = _agent_fs_path(path, profile_home=_fs_profile_home(profile))
+    await asyncio.to_thread(_hosted_fs_read_guard, target, request)
+    try:
+        st = target.stat()
+    except OSError as exc:
+        for exc_type, code in _FS_LIST_ERRNO:
+            if isinstance(exc, exc_type):
+                return {"entries": [], "error": code}
+        return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+    if not stat.S_ISDIR(st.st_mode):
+        return {"entries": [], "error": "ENOTDIR"}
+    try:
+        # `git ls-files` and the fallback walk block — keep them off the loop.
+        entries = await asyncio.to_thread(_fs_search_entries, str(target), q or "", limit)
+    except OSError as exc:
+        return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+    return {"entries": entries}
 
 
 @router.get("/api/fs/read-text")
