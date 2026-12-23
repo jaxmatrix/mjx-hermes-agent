@@ -972,6 +972,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dashboard": {
         # Visual theme: "default" | "midnight" | "ember" | "mono" | "cyberpunk" | "rose"
         "theme": "default",
+        # Login page behavior: "auto" (default — auto-SSO once on document loads, /login renders
+        # chooser), "internal" (always render /login, disable auto-SSO), or "external" (both
+        # document loads and /login redirect directly to a sole non-password IdP; multi-provider
+        # and password setups still render /login). Overridable via HERMES_DASHBOARD_LOGIN.
+        "login": "auto",
         # Process-isolation rollout controls. Read via the raw config loader, so tui_gateway.server
         # also owns explicit defaults.
         "turn_isolation": False,

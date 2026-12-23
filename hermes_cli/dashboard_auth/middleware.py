@@ -29,6 +29,7 @@ from hermes_cli.dashboard_auth.cookies import (
     clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
     read_session_provider, read_sso_attempt_cookie, set_session_cookies,
     set_session_provider_cookie, set_sso_attempt_cookie)
+from hermes_cli.dashboard_auth.login_mode import auto_sso_enabled
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
@@ -138,11 +139,14 @@ def _unauth_response(request: Request, *, reason: str) -> Response:
 def _auto_sso_response(request: Request) -> Response | None:
     """302 straight to ``/auth/login`` on an unauthenticated HTML load, or ``None``.
 
-    Only for a document load (not ``/api/*``) when exactly one interactive OAuth-style provider is
-    registered (a password provider must render the form) and the one-shot loop-guard cookie is
-    absent — a present marker means the portal had no session last time: clear it and fall back
-    to ``/login`` rather than ping-pong. Convenience, not a security check.
+    Only for a document load (not ``/api/*``) when ``dashboard.login`` is not ``internal``,
+    exactly one interactive OAuth-style provider is registered (a password provider must render
+    the form), and the one-shot loop-guard cookie is absent — a present marker means the portal
+    had no session last time: clear it and fall back to ``/login`` rather than ping-pong.
+    Convenience, not a security check.
     """
+    if not auto_sso_enabled():
+        return None
     if request.url.path.startswith("/api/"):
         return None
     gateway = webapp_sign_in.cookie_gateway(request)
