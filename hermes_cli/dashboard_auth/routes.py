@@ -20,6 +20,7 @@ allowlists the public ones.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -257,13 +258,24 @@ def _complete_login(request: Request, provider: str, session: Session, *, broker
 _HERMES_PKCE_FIELDS = frozenset({"provider", "next", "broker"})
 
 
-def _start_upstream_login(request: Request, name: str, p, *, audit_failure: bool, extra_pkce: dict[str, str]):
+def _start_upstream_login(
+    request: Request,
+    name: str,
+    p,
+    *,
+    audit_failure: bool,
+    extra_pkce: dict[str, str],
+    authorize_hints: Optional[dict[str, str]] = None,
+):
     """Run ``start_login`` and 302 to the IDP with the PKCE cookie set. That cookie is the only
     server-controlled channel surviving the round trip (IDPs echo back only code+state), so it
     carries the provider's registry key *name* plus ``extra_pkce``, over whatever the provider's
     own payload says for those fields."""
+    login_kwargs: dict[str, Any] = {"redirect_uri": _redirect_uri(request)}
+    if authorize_hints and getattr(p, "supports_authorize_hints", False):
+        login_kwargs["authorize_hints"] = authorize_hints
     try:
-        ls = p.start_login(redirect_uri=_redirect_uri(request))
+        ls = p.start_login(**login_kwargs)
     except ProviderError as e:
         if audit_failure:
             _login_failure(request, name, "provider_unreachable")
@@ -389,14 +401,20 @@ def _select_native_provider(provider: str) -> Optional[ProviderEntry]:
     return candidates[0] if len(candidates) == 1 else None
 
 
+# Conservative slug for optional upstream IdP connector hints (e.g. Dex ``connector_id``).
+_CONNECTOR_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
 @router.get("/auth/native/authorize", name="auth_native_authorize")
 async def auth_native_authorize(
     request: Request, provider: str = "", code_challenge: str = "",
-    code_challenge_method: str = "", redirect_uri: str = "", state: str = ""):
+    code_challenge_method: str = "", redirect_uri: str = "", state: str = "",
+    connector_id: str = ""):
     """Begin an RFC 8252 native-app login: stash a pending broker authorization keyed by an
     opaque ``broker_state`` riding in the gateway's own PKCE cookie (the desktop's
     challenge/state never touch it), then run the normal upstream round trip. Password providers
-    go to the ``/login`` form instead."""
+    go to the ``/login`` form instead. Optional ``connector_id`` is validated and forwarded as
+    ``authorize_hints`` only to providers declaring ``supports_authorize_hints``."""
     if (moved := _public_host_redirect(request)) is not None:
         return moved
     if code_challenge_method.upper() != "S256":
@@ -404,6 +422,8 @@ async def auth_native_authorize(
     if not code_challenge:
         raise _http(400, "code_challenge required")
     redirect_uri = _validate_loopback_redirect_uri(redirect_uri)
+    if connector_id and not _CONNECTOR_ID_RE.fullmatch(connector_id):
+        raise _http(400, "connector_id is invalid")
     selected = _select_native_provider(provider)
     if selected is None and not provider:
         candidates = list_interactive_entries()
@@ -438,7 +458,8 @@ async def auth_native_authorize(
         _set_pkce(resp, request, {"provider": name, "broker": broker_state})
         return resp
     resp = _start_upstream_login(
-        request, name, p, audit_failure=False, extra_pkce={"broker": broker_state})
+        request, name, p, audit_failure=False, extra_pkce={"broker": broker_state},
+        authorize_hints={"connector_id": connector_id} if connector_id else None)
     _audit(request, AuditEvent.NATIVE_AUTHORIZE_START, provider=name)
     return resp
 
