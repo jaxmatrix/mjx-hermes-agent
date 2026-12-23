@@ -27,7 +27,7 @@ from typing import Any, Deque, Dict, Optional
 from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -42,6 +42,7 @@ from hermes_cli.dashboard_auth.cookies import (
     clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie, detect_https,
     parse_pkce_payload, read_pkce_cookie, read_session_cookies, set_pkce_cookie,
     set_session_cookies)
+from hermes_cli.dashboard_auth.login_mode import login_is_external
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html, render_native_sign_in_done_html,
     render_private_launch_html)
@@ -280,11 +281,23 @@ def _start_upstream_login(request: Request, name: str, p, *, audit_failure: bool
 # --- Public: login page + provider list ------------------------------------
 
 @router.get("/login", name="login_page")
-async def login_page(request: Request) -> HTMLResponse:
+async def login_page(request: Request) -> Response:
     if private_launch(request.app.state) and not _has_active_native_broker(request):
         return HTMLResponse(render_private_launch_html(surface(request.app.state)), headers=_NO_STORE)
     # ``next=`` is set by the gate's redirect but /login is reachable directly.
     next_path = _validate_post_login_target(request.query_params.get("next", ""))
+    # ``dashboard.login: external`` hands /login straight to a sole non-password IdP.
+    # Multi-provider setups and password providers still render so break-glass stays reachable.
+    entries = list_interactive_entries()
+    if (
+        login_is_external()
+        and len(entries) == 1
+        and not getattr(entries[0].provider, "supports_password", False)
+    ):
+        auth_login = f"{_prefix(request)}/auth/login?provider={quote(entries[0].name, safe='')}"
+        if next_path:
+            auth_login = f"{auth_login}&next={quote(next_path, safe='')}"
+        return RedirectResponse(url=auth_login, status_code=302, headers=_NO_STORE)
     return HTMLResponse(
         render_login_html(next_path=next_path, prefix=_prefix(request)), headers=_NO_STORE)
 

@@ -63,9 +63,13 @@ def _require_https_or_loopback(url: str, *, field: str) -> str:
     """Reject non-HTTPS endpoint URLs (loopback http allowed) so a misconfigured
     issuer can't ship auth codes / refresh tokens in cleartext."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme == "https" or (parsed.scheme == "http" and (parsed.hostname or "") in ("localhost", "127.0.0.1", "::1")):
+    host = parsed.hostname or ""
+    # ``*.localhost`` is loopback by RFC 6761 — allow it for local multi-host dev.
+    if parsed.scheme == "https" or (
+        parsed.scheme == "http" and (host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost"))
+    ):
         return url
-    raise ProviderError(f"OIDC {field} must be https:// (or http on localhost), got {url!r}")
+    raise ProviderError(f"OIDC {field} must be https:// (or http on localhost / *.localhost), got {url!r}")
 
 
 def _origin(url: str) -> tuple:
@@ -83,13 +87,14 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
     name = "self-hosted"
     display_name = "Self-Hosted OIDC"
 
-    # Class-level default so partially-constructed instances (object.__new__ in
-    # tests) still verify with the standard clock-skew leeway.
+    # Class-level defaults so partially-constructed instances (object.__new__ in
+    # tests) still verify with the standard clock-skew leeway and no email filter.
     _id_token_leeway: float = DEFAULT_TOKEN_LEEWAY_SECONDS
+    _allowed_emails: frozenset[str] = frozenset()
 
     def __init__(
         self, *, issuer: str, client_id: str, scopes: str = _DEFAULT_SCOPES, client_secret: str = "",
-        id_token_leeway: float = DEFAULT_TOKEN_LEEWAY_SECONDS,
+        id_token_leeway: float = DEFAULT_TOKEN_LEEWAY_SECONDS, allowed_emails: str = "",
     ) -> None:
         if not issuer:
             raise ValueError("issuer is required")
@@ -100,6 +105,11 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
         self._issuer = issuer.rstrip("/")
         _require_https_or_loopback(self._issuer, field="issuer")
         self._client_id = client_id
+        # Optional identity allowlist (comma-separated emails, case-insensitive).
+        # Empty ⇒ any account the IDP authenticates may log in.
+        self._allowed_emails = frozenset(
+            e.strip().lower() for e in (allowed_emails or "").split(",") if e.strip()
+        )
         self._scopes = scopes.strip() or _DEFAULT_SCOPES
         # Clock-skew tolerance (seconds) for the ID token's exp/nbf/iat claims;
         # the default absorbs unsynced-IDP skew (#47815), 0 restores strict mode.
@@ -278,6 +288,13 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
         ``Session.access_token`` so the per-request ``verify_session`` re-verifies a real
         JWT; the opaque OAuth access token is not kept — the dashboard only needs identity."""
         email = str(claims.get("email", "") or "")
+        if self._allowed_emails and (
+            email.lower() not in self._allowed_emails
+            or claims.get("email_verified") is False
+        ):
+            raise ProviderError(
+                f"account {email or '<no email>'!r} is not allowed on this dashboard"
+            )
         # Org/tenant is non-standard: accept common spellings, else join ``groups`` so
         # multi-tenant IDPs surface *something* (free-form string).
         org_id = claims.get("org_id") or claims.get("organization") or ""
@@ -318,7 +335,9 @@ def _settings() -> dict:
         # Credential: canonical home is the env var / ~/.hermes/.env. Empty ⇒ public client.
         "client_secret": setting("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "client_secret"),
         # Clock-skew tolerance for ID-token exp/nbf/iat (config.yaml only; default 60s, 0 = strict).
-        "id_token_leeway": parse_leeway(oidc_cfg.get("id_token_leeway"))}
+        "id_token_leeway": parse_leeway(oidc_cfg.get("id_token_leeway")),
+        # Optional comma-separated email allowlist for binding one dashboard to specific accounts.
+        "allowed_emails": setting("HERMES_DASHBOARD_OIDC_ALLOWED_EMAILS", "allowed_emails")}
 
 
 def register(ctx) -> None:
@@ -327,7 +346,9 @@ def register(ctx) -> None:
     LAST_SKIP_REASON = ""
     kw, LAST_SKIP_REASON = register_provider(ctx, logger, _TAG, SelfHostedOIDCProvider, _settings)
     if kw is not None:
+        allow_count = len([e for e in (kw.get("allowed_emails") or "").split(",") if e.strip()])
         logger.info(
             "dashboard-auth-self-hosted: registered provider "
-            "(issuer=%s, client_id=%s, scopes=%r, confidential=%s, id_token_leeway=%ss)",
-            kw["issuer"], kw["client_id"], kw["scopes"], bool(kw["client_secret"]), kw["id_token_leeway"])  # never log the secret itself
+            "(issuer=%s, client_id=%s, scopes=%r, confidential=%s, id_token_leeway=%ss, allowed_emails=%s)",
+            kw["issuer"], kw["client_id"], kw["scopes"], bool(kw["client_secret"]), kw["id_token_leeway"],
+            allow_count or "any")  # never log the secret itself
