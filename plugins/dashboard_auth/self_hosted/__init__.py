@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -81,11 +82,15 @@ def _origin(url: str) -> tuple:
             parts.port or {"https": 443, "http": 80}.get(scheme))
 
 
+_CONNECTOR_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
 class SelfHostedOIDCProvider(JwtOAuthProvider):
     """Generic self-hosted OpenID Connect provider (authorization-code + PKCE)."""
 
     name = "self-hosted"
     display_name = "Self-Hosted OIDC"
+    supports_authorize_hints = True
 
     # Class-level defaults so partially-constructed instances (object.__new__ in
     # tests) still verify with the standard clock-skew leeway and no email filter.
@@ -124,12 +129,25 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
         self._discovery_lock = threading.Lock()
         self._jwks_client: Any = None
 
-    def start_login(self, *, redirect_uri: str) -> LoginStart:
+    def start_login(
+        self,
+        *,
+        redirect_uri: str,
+        authorize_hints: Optional[dict[str, str]] = None,
+    ) -> LoginStart:
         # Validate the redirect before discovery so a bad redirect_uri surfaces even when the IDP is unreachable.
         validate_redirect_uri(redirect_uri)
         disco = self._get_discovery()
-        return pkce_login_start(
+        login_start = pkce_login_start(
             disco["authorization_endpoint"], client_id=self._client_id, scope=self._scopes, redirect_uri=redirect_uri)
+        connector_id = (authorize_hints or {}).get("connector_id")
+        if isinstance(connector_id, str) and _CONNECTOR_ID_RE.fullmatch(connector_id):
+            parts = urllib.parse.urlsplit(login_start.redirect_url)
+            query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            query.append(("connector_id", connector_id))
+            redirect_url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+            return LoginStart(redirect_url=redirect_url, cookie_payload=login_start.cookie_payload)
+        return login_start
 
     def revoke_session(self, *, refresh_token: str) -> None:
         # Best-effort RFC 7009 revocation when the IDP advertises an endpoint.
