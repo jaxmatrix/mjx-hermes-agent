@@ -130,6 +130,7 @@ def _make_provider(
     scopes: str | None = None,
     client_secret: str | None = None,
     auth_methods: Any = "__unset__",
+    allowed_emails: str | None = None,
 ):
     """Construct a provider with discovery + JWKS stubbed (no network).
 
@@ -143,6 +144,8 @@ def _make_provider(
         kwargs["scopes"] = scopes
     if client_secret is not None:
         kwargs["client_secret"] = client_secret
+    if allowed_emails is not None:
+        kwargs["allowed_emails"] = allowed_emails
     p = oidc_plugin.SelfHostedOIDCProvider(**kwargs)
     # Pre-seed discovery so nothing hits the network.
     disco = dict(_DISCOVERY_DOC)
@@ -854,3 +857,41 @@ class TestForgedSignature:
         token = jwt.encode({"iss": _ISSUER, "aud": _CLIENT_ID, "sub": "usr_abc", "iat": now, "exp": now + 900},
                            pem, algorithm="RS256", headers={"kid": rsa_keypair["kid"]})
         assert provider.verify_session(access_token=token) is None
+
+
+class TestAllowedEmailsAndSubdomainLoopback:
+    def test_allowed_email_succeeds_case_insensitively(self, rsa_keypair):
+        provider = _make_provider(rsa_keypair, allowed_emails="Alice@Example.com, bob@example.com")
+        token = _mint_id_token(rsa_keypair, email="alice@example.com", extra_claims={"email_verified": True})
+        session = provider._session(token, "", provider._verify_id_token(token))
+        assert session.email == "alice@example.com"
+
+    def test_disallowed_email_is_rejected(self, rsa_keypair):
+        provider = _make_provider(rsa_keypair, allowed_emails="alice@example.com")
+        token = _mint_id_token(rsa_keypair, email="mallory@example.com", extra_claims={"email_verified": True})
+        with pytest.raises(ProviderError, match="not allowed"):
+            provider._session(token, "", provider._verify_id_token(token))
+
+    def test_unverified_email_is_rejected_when_allowlist_set(self, rsa_keypair):
+        provider = _make_provider(rsa_keypair, allowed_emails="alice@example.com")
+        token = _mint_id_token(rsa_keypair, email="alice@example.com", extra_claims={"email_verified": False})
+        with pytest.raises(ProviderError, match="not allowed"):
+            provider._session(token, "", provider._verify_id_token(token))
+
+    def test_register_reads_allowed_emails_from_env(self, monkeypatch):
+        monkeypatch.setattr(
+            oidc_plugin,
+            "_load_config_oauth_section",
+            lambda: {"issuer": _ISSUER, "client_id": _CLIENT_ID},
+        )
+        monkeypatch.setenv("HERMES_DASHBOARD_OIDC_ALLOWED_EMAILS", "Alice@Example.com, bob@example.com")
+        ctx = MagicMock()
+        oidc_plugin.register(ctx)
+        registered = ctx.register_dashboard_auth_provider.call_args.args[0]
+        assert registered._allowed_emails == frozenset({"alice@example.com", "bob@example.com"})
+
+    def test_rfc6761_subdomain_localhost_is_allowed_over_http(self):
+        provider = oidc_plugin.SelfHostedOIDCProvider(
+            issuer="http://dex.localhost:5556", client_id=_CLIENT_ID
+        )
+        assert provider._issuer == "http://dex.localhost:5556"
